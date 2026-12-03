@@ -15,10 +15,12 @@ from langchain_core.documents import Document
 
 from modules.llm_chain import (
     LLMProviderError,
+    StudyContentError,
     format_context,
     format_history,
     get_sources_from_docs,
     generate_answer,
+    generate_quiz_questions,
 )
 
 SECRET_SENTINEL = "SYNTHETIC_GEMINI_SECRET_DO_NOT_LOG"
@@ -122,7 +124,7 @@ class TestGenerateAnswer:
 
             get_llm()
 
-        assert model_factory.call_args.kwargs["max_retries"] == 1
+        assert model_factory.call_args.kwargs["max_retries"] == 0
         assert model_factory.call_args.kwargs["timeout"] == 17.5
 
     @patch("modules.llm_chain.get_llm")
@@ -177,13 +179,103 @@ class TestGenerateAnswer:
     def test_provider_response_is_not_written_to_logs(self, caplog):
         mock_llm = MagicMock()
         mock_llm.invoke.return_value = MagicMock(content=SECRET_SENTINEL)
+        prompt = "SECRET_USER_PROMPT_DO_NOT_LOG"
+        document_text = "SECRET_DOCUMENT_CONTENT_DO_NOT_LOG"
 
         with patch("modules.llm_chain.get_llm", return_value=mock_llm):
             with caplog.at_level(logging.INFO, logger="modules.llm_chain"):
-                answer = generate_answer("What is Agile?", [_make_doc("Agile context")])
+                answer = generate_answer(prompt, [_make_doc(document_text)])
 
         assert answer == SECRET_SENTINEL
         assert SECRET_SENTINEL not in caplog.text
+        assert prompt not in caplog.text
+        assert document_text not in caplog.text
+
+    @pytest.mark.parametrize("content", ["", " \t\n"])
+    def test_empty_normal_response_raises_safe_error(self, content):
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content=content)
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            pytest.raises(LLMProviderError) as raised,
+        ):
+            generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert raised.value.category == "empty_response"
+        assert "empty response" in raised.value.user_message
+
+    @pytest.mark.parametrize(
+        ("content", "expected"),
+        [
+            ("Plain text answer", "Plain text answer"),
+            (
+                [
+                    {"type": "text", "text": "First part"},
+                    {"type": "image", "image_url": "ignored"},
+                    "Second part",
+                ],
+                "First part\nSecond part",
+            ),
+        ],
+    )
+    def test_extracts_supported_normal_response_content(self, content, expected):
+        mock_llm = MagicMock()
+        mock_llm.invoke.return_value = MagicMock(content=content)
+
+        with patch("modules.llm_chain.get_llm", return_value=mock_llm):
+            assert generate_answer("Question", [_make_doc("Context")]) == expected
+
+    def test_retries_transient_504_after_provider_retry_hint(self):
+        gateway_timeout = RuntimeError("504 GATEWAY_TIMEOUT")
+        gateway_timeout.code = 504
+        gateway_timeout.response = SimpleNamespace(
+            headers={"retry-after": "4"}
+        )
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = [
+            gateway_timeout,
+            MagicMock(content="Recovered answer"),
+        ]
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep") as sleep,
+        ):
+            answer = generate_answer("Question", [_make_doc("Context")])
+
+        assert answer == "Recovered answer"
+        assert mock_llm.invoke.call_count == 2
+        sleep.assert_called_once_with(4)
+
+    def test_504_failure_stops_after_bounded_attempts(self):
+        gateway_timeout = RuntimeError("504 GATEWAY_TIMEOUT")
+        gateway_timeout.code = 504
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = gateway_timeout
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep"),
+            pytest.raises(LLMProviderError) as raised,
+        ):
+            generate_answer("Question", [_make_doc("Context")])
+
+        assert raised.value.category == "timeout"
+        assert mock_llm.invoke.call_count == 3
+
+    @pytest.mark.parametrize("content", ["", " \t\n", "not valid JSON"])
+    def test_empty_or_malformed_structured_response_raises_safe_error(self, content):
+        response = MagicMock(content=content)
+
+        with (
+            patch("modules.llm_chain._invoke_llm_safely", return_value=response),
+            pytest.raises(StudyContentError),
+        ):
+            generate_quiz_questions(
+                [_make_doc("Agile uses iteration.", source="guide.pdf", page=1)],
+                5,
+            )
 
     def test_retries_transient_503_with_exponential_backoff(self, caplog):
         unavailable = RuntimeError("503 UNAVAILABLE")

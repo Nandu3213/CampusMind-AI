@@ -45,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 _MAX_LLM_ATTEMPTS = 3
 _MAX_LLM_RETRY_TIME_SECONDS = 30.0
-_RETRYABLE_STATUS_CODES = {429, 503}
+_RETRYABLE_STATUS_CODES = {429, 503, 504}
 
 
 class MissingAPIKeyError(ValueError):
@@ -64,6 +64,7 @@ class LLMProviderError(RuntimeError):
         "overloaded": "Gemini is temporarily busy. Please try again shortly.",
         "timeout": "Gemini took too long to respond. Please try again.",
         "network": "Gemini could not be reached. Check the connection and try again.",
+        "empty_response": "Gemini returned an empty response. Please try again.",
         "unexpected": "Gemini could not complete the request. Please try again.",
     }
 
@@ -298,7 +299,7 @@ def get_llm(
         temperature=temperature,
         convert_system_message_to_human=True,
         timeout=LLM_REQUEST_TIMEOUT_SECONDS,
-        max_retries=1,
+        max_retries=0,
     )
     logger.info("LLM initialized: %s (temp=%.2f)", model_name, temperature)
     return llm
@@ -469,6 +470,21 @@ def _invoke_llm_safely(messages: list) -> object:
         raise LLMProviderError(category) from None
 
 
+def _extract_response_text(response: object) -> str | None:
+    content = getattr(response, "content", None)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        text_parts = []
+        for block in content:
+            if isinstance(block, str):
+                text_parts.append(block)
+            elif isinstance(block, dict) and isinstance(block.get("text"), str):
+                text_parts.append(block["text"])
+        return "\n".join(text_parts)
+    return None
+
+
 def generate_answer(
     query: str,
     retrieved_docs: list[Document],
@@ -523,7 +539,11 @@ def generate_answer(
     )
 
     response = _invoke_llm_safely(messages)
-    answer = response.content
+    answer = _extract_response_text(response)
+    if answer is None:
+        raise LLMProviderError("unexpected")
+    if not answer.strip():
+        raise LLMProviderError("empty_response")
     logger.info("LLM response received (%d chars).", len(answer))
     return answer
 
@@ -554,17 +574,9 @@ must be copied exactly from a cited excerpt."""
 
 
 def _response_text(response: object) -> str:
-    content = getattr(response, "content", None)
-    if isinstance(content, str):
+    content = _extract_response_text(response)
+    if content is not None and content.strip():
         return content
-    if isinstance(content, list):
-        text_parts = [
-            str(block["text"])
-            for block in content
-            if isinstance(block, dict) and isinstance(block.get("text"), str)
-        ]
-        if text_parts:
-            return "\n".join(text_parts)
     raise StudyContentError(
         "The study material could not be validated. Please try again."
     )
@@ -572,6 +584,10 @@ def _response_text(response: object) -> str:
 
 def _parse_study_json(response_text: str) -> dict:
     cleaned = response_text.strip()
+    if not cleaned:
+        raise StudyContentError(
+            "The study material could not be validated. Please try again."
+        )
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE)
     try:
