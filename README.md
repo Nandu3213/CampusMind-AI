@@ -169,7 +169,7 @@ All settings can be customized via environment variables in `.env`:
 | `CHUNK_SIZE` | `1000` | Characters per chunk |
 | `CHUNK_OVERLAP` | `200` | Overlap between chunks |
 | `EMBEDDING_MODEL_NAME` | `sentence-transformers/all-MiniLM-L6-v2` | FastEmbed model identifier (ONNX, 384 dimensions) |
-| `LLM_MODEL_NAME` | `gemini-3.8-flash` | Gemini model configured in `config.py` |
+| `LLM_MODEL_NAME` | `gemini-3.6-flash` | Stable Gemini Flash model configured in `config.py` |
 | `LLM_TEMPERATURE` | `0.3` | LLM creativity (0.0–1.0) |
 | `RETRIEVAL_TOP_K` | `5` | Number of chunks retrieved |
 | `MAX_HISTORY_TURNS` | `10` | Conversation turns sent to LLM |
@@ -240,7 +240,7 @@ with another distance metric; verify that the source embedding model matches
 | Text Splitting | LangChain | Semantic-aware recursive splitting |
 | Embeddings | FastEmbed / ONNX Runtime | Local CPU embeddings without importing PyTorch |
 | Vector Store | ChromaDB | Persistent, no server needed |
-| LLM | Google Gemini (`gemini-3.8-flash` by default) | Configurable through `LLM_MODEL_NAME` |
+| LLM | Google Gemini (`gemini-3.6-flash` by default) | Configurable through `LLM_MODEL_NAME` |
 | Orchestration | LangChain | Unified interface for RAG pipeline |
 | Hosted storage | Supabase Postgres, pgvector, and private Storage | Optional shared-demo backend |
 

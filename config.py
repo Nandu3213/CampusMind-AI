@@ -83,7 +83,7 @@ EMBEDDING_MODEL_NAME = _setting(
 )
 
 # ── LLM ──────────────────────────────────────────────────────────────
-LLM_MODEL_NAME = _setting("LLM_MODEL_NAME", "gemini-3.8-flash")
+LLM_MODEL_NAME = _setting("LLM_MODEL_NAME", "gemini-3.6-flash")
 LLM_TEMPERATURE = float(_setting("LLM_TEMPERATURE", "0.3"))
 
 # ── Retrieval ────────────────────────────────────────────────────────

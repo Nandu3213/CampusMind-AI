@@ -7,8 +7,10 @@ in integration tests.
 """
 
 import logging
-import pytest
+from types import SimpleNamespace
 from unittest.mock import patch, MagicMock
+
+import pytest
 from langchain_core.documents import Document
 
 from modules.llm_chain import (
@@ -110,6 +112,17 @@ class TestGetSourcesFromDocs:
 # ── Tests: generate_answer (mocked LLM) ─────────────────────────────
 
 class TestGenerateAnswer:
+    def test_disables_sdk_retries_for_single_controlled_retry_loop(self):
+        with (
+            patch("modules.llm_chain.GOOGLE_API_KEY", "fake_key"),
+            patch("modules.llm_chain.ChatGoogleGenerativeAI") as model_factory,
+        ):
+            from modules.llm_chain import get_llm
+
+            get_llm()
+
+        assert model_factory.call_args.kwargs["max_retries"] == 1
+
     @patch("modules.llm_chain.get_llm")
     @patch("modules.llm_chain.GOOGLE_API_KEY", "fake_key")
     def test_calls_llm_and_returns_content(self, mock_get_llm):
@@ -169,3 +182,96 @@ class TestGenerateAnswer:
 
         assert answer == SECRET_SENTINEL
         assert SECRET_SENTINEL not in caplog.text
+
+    def test_retries_transient_503_with_exponential_backoff(self):
+        unavailable = RuntimeError("503 UNAVAILABLE")
+        unavailable.code = 503
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = [
+            unavailable,
+            unavailable,
+            MagicMock(content="Recovered answer"),
+        ]
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep") as sleep,
+        ):
+            answer = generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert answer == "Recovered answer"
+        assert mock_llm.invoke.call_count == 3
+        assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+
+    def test_retries_429_after_provider_retry_delay(self):
+        rate_limited = RuntimeError("429 RESOURCE_EXHAUSTED")
+        rate_limited.code = 429
+        rate_limited.response = SimpleNamespace(headers={"retry-after": "9"})
+        wrapped_error = RuntimeError("LangChain provider error")
+        wrapped_error.__cause__ = rate_limited
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = [
+            wrapped_error,
+            MagicMock(content="Recovered answer"),
+        ]
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep") as sleep,
+        ):
+            answer = generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert answer == "Recovered answer"
+        assert mock_llm.invoke.call_count == 2
+        sleep.assert_called_once_with(9)
+
+    def test_quota_exhaustion_stops_after_bounded_attempts(self):
+        rate_limited = RuntimeError("429 RESOURCE_EXHAUSTED")
+        rate_limited.code = 429
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = rate_limited
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep"),
+            pytest.raises(LLMProviderError) as raised,
+        ):
+            generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert raised.value.category == "quota"
+        assert "quota" in raised.value.user_message
+        assert mock_llm.invoke.call_count == 3
+
+    def test_non_transient_provider_error_is_not_retried(self):
+        bad_request = RuntimeError("400 INVALID_ARGUMENT")
+        bad_request.code = 400
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = bad_request
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.sleep") as sleep,
+            pytest.raises(LLMProviderError),
+        ):
+            generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        mock_llm.invoke.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_retry_delay_from_google_retry_info(self):
+        error = RuntimeError("429 RESOURCE_EXHAUSTED")
+        error.code = 429
+        error.details = {
+            "error": {
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "5.5s",
+                    }
+                ]
+            }
+        }
+
+        from modules.llm_chain import _retry_delay
+
+        assert _retry_delay(error, 1) == 5.5

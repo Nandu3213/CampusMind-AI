@@ -21,6 +21,9 @@ Design Decisions:
 import logging
 import json
 import re
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.documents import Document
@@ -34,6 +37,9 @@ from modules.exam_prep import (
 
 logger = logging.getLogger(__name__)
 
+_MAX_LLM_ATTEMPTS = 3
+_RETRYABLE_STATUS_CODES = {429, 503}
+
 
 class MissingAPIKeyError(ValueError):
     """Raised when Gemini is not configured with an API key."""
@@ -44,7 +50,11 @@ class LLMProviderError(RuntimeError):
 
     _MESSAGES = {
         "authentication": "Gemini authentication failed. Check the API key configuration.",
-        "quota": "Gemini's quota or rate limit was reached. Please try again later.",
+        "quota": (
+            "Gemini's request quota has been reached. Please wait before trying "
+            "again, or check your Google AI Studio usage limits."
+        ),
+        "overloaded": "Gemini is temporarily busy. Please try again shortly.",
         "timeout": "Gemini took too long to respond. Please try again.",
         "network": "Gemini could not be reached. Check the connection and try again.",
         "unexpected": "Gemini could not complete the request. Please try again.",
@@ -64,11 +74,110 @@ class StudyContentError(ValueError):
         super().__init__(message)
 
 
+def _exception_chain(error: Exception):
+    """Yield an error and its wrapped causes without revisiting any object."""
+    seen = set()
+    current: Exception | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        yield current
+        current = current.__cause__ or current.__context__
+
+
+def _provider_status_code(error: Exception) -> int | None:
+    for cause in _exception_chain(error):
+        for attribute in ("status_code", "code"):
+            status_code = getattr(cause, attribute, None)
+            if isinstance(status_code, int):
+                return status_code
+    return None
+
+
+def _duration_seconds(value: object) -> float | None:
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    if isinstance(value, str):
+        match = re.fullmatch(r"\s*(\d+(?:\.\d+)?)s\s*", value)
+        if match:
+            return float(match.group(1))
+    if isinstance(value, dict):
+        seconds = value.get("seconds", 0)
+        nanos = value.get("nanos", 0)
+        if isinstance(seconds, (int, float)) and isinstance(nanos, (int, float)):
+            return max(0.0, float(seconds) + float(nanos) / 1_000_000_000)
+    return None
+
+
+def _retry_delay_from_details(value: object) -> float | None:
+    if isinstance(value, dict):
+        for key, nested in value.items():
+            if key.casefold() in {"retrydelay", "retry_delay"}:
+                delay = _duration_seconds(nested)
+                if delay is not None:
+                    return delay
+            delay = _retry_delay_from_details(nested)
+            if delay is not None:
+                return delay
+    elif isinstance(value, list):
+        for nested in value:
+            delay = _retry_delay_from_details(nested)
+            if delay is not None:
+                return delay
+    return None
+
+
+def _retry_delay(error: Exception, attempt: int) -> float:
+    """Use Google's retry hint where available; otherwise exponential backoff."""
+    fallback = 2 ** (attempt - 1)
+    for cause in _exception_chain(error):
+        response = getattr(cause, "response", None)
+        headers = getattr(response, "headers", None)
+        if headers:
+            retry_after_ms = headers.get("retry-after-ms")
+            if retry_after_ms is not None:
+                try:
+                    return max(fallback, float(retry_after_ms) / 1000)
+                except (TypeError, ValueError):
+                    pass
+
+            retry_after = headers.get("retry-after")
+            if retry_after is not None:
+                try:
+                    return max(fallback, float(retry_after))
+                except (TypeError, ValueError):
+                    try:
+                        retry_at = parsedate_to_datetime(retry_after)
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        return max(
+                            fallback,
+                            (retry_at - datetime.now(timezone.utc)).total_seconds(),
+                        )
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+
+        delay = _retry_delay_from_details(getattr(cause, "details", None))
+        if delay is not None:
+            return max(fallback, delay)
+
+        match = re.search(
+            r"retry_delay\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?",
+            str(cause),
+        )
+        if match:
+            delay = float(match.group(1))
+            if match.group(2):
+                delay += float(match.group(2)) / 1_000_000_000
+            return max(fallback, delay)
+
+    return float(fallback)
+
+
 def _provider_error_category(error: Exception) -> str:
     """Classify provider errors without retaining or logging their text."""
     error_name = type(error).__name__.casefold()
     error_message = str(error).casefold()
-    status_code = getattr(error, "status_code", None)
+    status_code = _provider_status_code(error)
 
     if status_code in (401, 403) or any(
         marker in error_name
@@ -92,6 +201,10 @@ def _provider_error_category(error: Exception) -> str:
         for marker in ("quota", "resource_exhausted", "rate limit", "too many requests")
     ):
         return "quota"
+    if status_code == 503 or any(
+        marker in error_name for marker in ("unavailable", "serviceunavailable")
+    ) or "unavailable" in error_message:
+        return "overloaded"
     if status_code in (408, 504) or any(
         marker in error_name for marker in ("timeout", "deadlineexceeded")
     ) or any(
@@ -177,6 +290,7 @@ def get_llm(
         google_api_key=GOOGLE_API_KEY,
         temperature=temperature,
         convert_system_message_to_human=True,
+        max_retries=1,
     )
     logger.info("LLM initialized: %s (temp=%.2f)", model_name, temperature)
     return llm
@@ -244,7 +358,25 @@ def format_history(
 
 def _invoke_llm_safely(messages: list) -> object:
     try:
-        return get_llm().invoke(messages)
+        llm = get_llm()
+        for attempt in range(1, _MAX_LLM_ATTEMPTS + 1):
+            try:
+                return llm.invoke(messages)
+            except Exception as error:
+                if (
+                    _provider_status_code(error) not in _RETRYABLE_STATUS_CODES
+                    or attempt == _MAX_LLM_ATTEMPTS
+                ):
+                    raise
+                delay = _retry_delay(error, attempt)
+                logger.warning(
+                    "Retrying Gemini request (attempt=%d, delay_seconds=%.2f, "
+                    "status_code=%d).",
+                    attempt + 1,
+                    delay,
+                    _provider_status_code(error),
+                )
+                time.sleep(delay)
     except MissingAPIKeyError:
         raise
     except Exception as error:
