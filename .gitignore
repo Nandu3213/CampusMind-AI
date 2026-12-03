@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+.eggs/
+
+# Virtual environment
+venv/
+.venv/
+env/
+
+# Environment variables
+.env
+
+# Data & logs
+data/chroma_db/
+logs/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# CampusMind AI private data
+data/chroma_db_safety_backup_*/
+data/workspace.sqlite3*
+data/workspace_documents/
+
+# Test cache
+.pytest_cache/
+
+data/
