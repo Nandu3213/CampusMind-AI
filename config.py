@@ -84,7 +84,9 @@ EMBEDDING_MODEL_NAME = _setting(
 )
 
 # ── LLM ──────────────────────────────────────────────────────────────
-LLM_MODEL_NAME = _setting("LLM_MODEL_NAME", "gemini-3.6-flash")
+
+# ── LLM ──────────────────────────────────────────────────────────────
+LLM_MODEL_NAME = _setting("LLM_MODEL_NAME", "gemini-3.5-flash-lite")
 LLM_TEMPERATURE = float(_setting("LLM_TEMPERATURE", "0.3"))
 LLM_REQUEST_TIMEOUT_SECONDS = float(
     _setting("LLM_REQUEST_TIMEOUT_SECONDS", "30")
@@ -96,6 +98,7 @@ if (
     raise ValueError(
         "LLM_REQUEST_TIMEOUT_SECONDS must be finite and at least 0.001."
     )
+
 
 # ── Retrieval ────────────────────────────────────────────────────────
 RETRIEVAL_TOP_K = int(_setting("RETRIEVAL_TOP_K", "5"))
