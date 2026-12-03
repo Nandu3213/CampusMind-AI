@@ -171,6 +171,7 @@ All settings can be customized via environment variables in `.env`:
 | `EMBEDDING_MODEL_NAME` | `sentence-transformers/all-MiniLM-L6-v2` | FastEmbed model identifier (ONNX, 384 dimensions) |
 | `LLM_MODEL_NAME` | `gemini-3.6-flash` | Stable Gemini Flash model configured in `config.py` |
 | `LLM_TEMPERATURE` | `0.3` | LLM creativity (0.0–1.0) |
+| `LLM_REQUEST_TIMEOUT_SECONDS` | `30` | Maximum timeout for each Gemini HTTP request |
 | `RETRIEVAL_TOP_K` | `5` | Number of chunks retrieved |
 | `MAX_HISTORY_TURNS` | `10` | Conversation turns sent to LLM |
 | `CHROMA_COLLECTION_NAME` | `college_docs` | ChromaDB collection |

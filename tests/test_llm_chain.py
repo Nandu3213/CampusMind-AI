@@ -112,9 +112,10 @@ class TestGetSourcesFromDocs:
 # ── Tests: generate_answer (mocked LLM) ─────────────────────────────
 
 class TestGenerateAnswer:
-    def test_disables_sdk_retries_for_single_controlled_retry_loop(self):
+    def test_configures_finite_http_timeout_and_disables_sdk_retries(self):
         with (
             patch("modules.llm_chain.GOOGLE_API_KEY", "fake_key"),
+            patch("modules.llm_chain.LLM_REQUEST_TIMEOUT_SECONDS", 17.5),
             patch("modules.llm_chain.ChatGoogleGenerativeAI") as model_factory,
         ):
             from modules.llm_chain import get_llm
@@ -122,6 +123,7 @@ class TestGenerateAnswer:
             get_llm()
 
         assert model_factory.call_args.kwargs["max_retries"] == 1
+        assert model_factory.call_args.kwargs["timeout"] == 17.5
 
     @patch("modules.llm_chain.get_llm")
     @patch("modules.llm_chain.GOOGLE_API_KEY", "fake_key")
@@ -183,7 +185,7 @@ class TestGenerateAnswer:
         assert answer == SECRET_SENTINEL
         assert SECRET_SENTINEL not in caplog.text
 
-    def test_retries_transient_503_with_exponential_backoff(self):
+    def test_retries_transient_503_with_exponential_backoff(self, caplog):
         unavailable = RuntimeError("503 UNAVAILABLE")
         unavailable.code = 503
         mock_llm = MagicMock()
@@ -196,12 +198,19 @@ class TestGenerateAnswer:
         with (
             patch("modules.llm_chain.get_llm", return_value=mock_llm),
             patch("modules.llm_chain.time.sleep") as sleep,
+            caplog.at_level(logging.INFO, logger="modules.llm_chain"),
         ):
-            answer = generate_answer("What is Agile?", [_make_doc("Agile context")])
+            answer = generate_answer(
+                "SECRET_USER_PROMPT_DO_NOT_LOG",
+                [_make_doc("Agile context")],
+            )
 
         assert answer == "Recovered answer"
         assert mock_llm.invoke.call_count == 3
         assert [call.args[0] for call in sleep.call_args_list] == [1, 2]
+        assert "attempts=3" in caplog.text
+        assert "retry_delay_seconds=1.00" in caplog.text
+        assert "SECRET_USER_PROMPT_DO_NOT_LOG" not in caplog.text
 
     def test_retries_429_after_provider_retry_delay(self):
         rate_limited = RuntimeError("429 RESOURCE_EXHAUSTED")
@@ -275,3 +284,58 @@ class TestGenerateAnswer:
         from modules.llm_chain import _retry_delay
 
         assert _retry_delay(error, 1) == 5.5
+
+    def test_long_retry_hint_skips_retry_and_shows_temporary_busy(self):
+        rate_limited = RuntimeError("503 UNAVAILABLE")
+        rate_limited.code = 503
+        rate_limited.details = {"error": {"details": [{"retryDelay": "60s"}]}}
+        mock_llm = MagicMock()
+        mock_llm.invoke.side_effect = rate_limited
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.monotonic", return_value=0),
+            patch("modules.llm_chain.time.sleep") as sleep,
+            pytest.raises(LLMProviderError) as raised,
+        ):
+            generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert raised.value.category == "overloaded"
+        assert "temporarily busy" in raised.value.user_message
+        mock_llm.invoke.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_retry_delays_and_attempts_share_the_30_second_budget(self):
+        clock = [0.0]
+        first_error = RuntimeError("503 UNAVAILABLE")
+        first_error.code = 503
+        first_error.details = {"error": {"details": [{"retryDelay": "15s"}]}}
+        second_error = RuntimeError("503 UNAVAILABLE")
+        second_error.code = 503
+        second_error.details = {"error": {"details": [{"retryDelay": "6s"}]}}
+        errors = iter((first_error, second_error))
+        mock_llm = MagicMock()
+
+        def invoke(*args, **kwargs):
+            clock[0] += 10 if mock_llm.invoke.call_count == 1 else 4
+            raise next(errors)
+
+        mock_llm.invoke.side_effect = invoke
+
+        with (
+            patch("modules.llm_chain.get_llm", return_value=mock_llm),
+            patch("modules.llm_chain.time.monotonic", side_effect=lambda: clock[0]),
+            patch(
+                "modules.llm_chain.time.sleep",
+                side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay),
+            ) as sleep,
+            pytest.raises(LLMProviderError) as raised,
+        ):
+            generate_answer("What is Agile?", [_make_doc("Agile context")])
+
+        assert raised.value.category == "overloaded"
+        assert mock_llm.invoke.call_count == 2
+        sleep.assert_called_once_with(15)
+        assert mock_llm.invoke.call_args_list[0].kwargs["timeout"] == 30
+        assert mock_llm.invoke.call_args_list[1].kwargs["timeout"] == 5
+        assert clock[0] == 29

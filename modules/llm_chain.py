@@ -24,11 +24,17 @@ import re
 import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import uuid
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.documents import Document
 
-from config import GOOGLE_API_KEY, LLM_MODEL_NAME, LLM_TEMPERATURE
+from config import (
+    GOOGLE_API_KEY,
+    LLM_MODEL_NAME,
+    LLM_REQUEST_TIMEOUT_SECONDS,
+    LLM_TEMPERATURE,
+)
 from modules.exam_prep import (
     build_exam_task_instructions,
     is_exam_prep_query,
@@ -38,6 +44,7 @@ from modules.exam_prep import (
 logger = logging.getLogger(__name__)
 
 _MAX_LLM_ATTEMPTS = 3
+_MAX_LLM_RETRY_TIME_SECONDS = 30.0
 _RETRYABLE_STATUS_CODES = {429, 503}
 
 
@@ -290,6 +297,7 @@ def get_llm(
         google_api_key=GOOGLE_API_KEY,
         temperature=temperature,
         convert_system_message_to_human=True,
+        timeout=LLM_REQUEST_TIMEOUT_SECONDS,
         max_retries=1,
     )
     logger.info("LLM initialized: %s (temp=%.2f)", model_name, temperature)
@@ -357,34 +365,106 @@ def format_history(
 
 
 def _invoke_llm_safely(messages: list) -> object:
+    request_id = uuid.uuid4().hex[:8]
+    started_at = time.monotonic()
+    attempts_made = 0
     try:
         llm = get_llm()
         for attempt in range(1, _MAX_LLM_ATTEMPTS + 1):
+            remaining_budget = _MAX_LLM_RETRY_TIME_SECONDS - (
+                time.monotonic() - started_at
+            )
+            if remaining_budget <= 0.001:
+                logger.warning(
+                    "Gemini retry budget exhausted before attempt "
+                    "(request_id=%s, attempts=%d, elapsed_seconds=%.2f).",
+                    request_id,
+                    attempts_made,
+                    time.monotonic() - started_at,
+                )
+                raise LLMProviderError("overloaded")
+
+            attempt_started_at = time.monotonic()
+            attempts_made = attempt
             try:
-                return llm.invoke(messages)
+                response = llm.invoke(
+                    messages,
+                    timeout=min(LLM_REQUEST_TIMEOUT_SECONDS, remaining_budget),
+                )
             except Exception as error:
+                status_code = _provider_status_code(error)
+                attempt_elapsed = time.monotonic() - attempt_started_at
                 if (
-                    _provider_status_code(error) not in _RETRYABLE_STATUS_CODES
+                    status_code not in _RETRYABLE_STATUS_CODES
                     or attempt == _MAX_LLM_ATTEMPTS
                 ):
+                    logger.warning(
+                        "Gemini attempt failed (request_id=%s, attempt=%d/%d, "
+                        "status_code=%s, attempt_elapsed_seconds=%.2f).",
+                        request_id,
+                        attempt,
+                        _MAX_LLM_ATTEMPTS,
+                        status_code,
+                        attempt_elapsed,
+                    )
                     raise
                 delay = _retry_delay(error, attempt)
+                elapsed = time.monotonic() - started_at
+                remaining_budget = _MAX_LLM_RETRY_TIME_SECONDS - elapsed
+                if delay >= remaining_budget:
+                    logger.warning(
+                        "Gemini retry skipped (request_id=%s, status_code=%d, "
+                        "retry_delay_seconds=%.2f, remaining_budget_seconds=%.2f).",
+                        request_id,
+                        status_code,
+                        delay,
+                        max(0.0, remaining_budget),
+                    )
+                    raise LLMProviderError("overloaded")
                 logger.warning(
-                    "Retrying Gemini request (attempt=%d, delay_seconds=%.2f, "
-                    "status_code=%d).",
+                    "Retrying Gemini request (request_id=%s, next_attempt=%d/%d, "
+                    "status_code=%d, attempt_elapsed_seconds=%.2f, "
+                    "retry_delay_seconds=%.2f, elapsed_seconds=%.2f).",
+                    request_id,
                     attempt + 1,
+                    _MAX_LLM_ATTEMPTS,
+                    status_code,
+                    attempt_elapsed,
                     delay,
-                    _provider_status_code(error),
+                    elapsed,
                 )
                 time.sleep(delay)
+            else:
+                logger.info(
+                    "Gemini request completed (request_id=%s, attempts=%d, "
+                    "elapsed_seconds=%.2f).",
+                    request_id,
+                    attempt,
+                    time.monotonic() - started_at,
+                )
+                return response
     except MissingAPIKeyError:
+        raise
+    except LLMProviderError as error:
+        logger.warning(
+            "Gemini request stopped (request_id=%s, category=%s, attempts=%d, "
+            "elapsed_seconds=%.2f).",
+            request_id,
+            error.category,
+            attempts_made,
+            time.monotonic() - started_at,
+        )
         raise
     except Exception as error:
         category = _provider_error_category(error)
         logger.error(
-            "Gemini request failed (category=%s, error_type=%s).",
+            "Gemini request failed (request_id=%s, category=%s, error_type=%s, "
+            "attempts=%d, elapsed_seconds=%.2f).",
+            request_id,
             category,
             type(error).__name__,
+            attempts_made,
+            time.monotonic() - started_at,
         )
         raise LLMProviderError(category) from None
 

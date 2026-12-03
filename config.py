@@ -5,6 +5,7 @@ All tuneable parameters and environment variables are defined here,
 keeping the rest of the codebase free of magic constants.
 """
 
+import math
 import os
 from pathlib import Path
 from dotenv import load_dotenv
@@ -85,6 +86,16 @@ EMBEDDING_MODEL_NAME = _setting(
 # ── LLM ──────────────────────────────────────────────────────────────
 LLM_MODEL_NAME = _setting("LLM_MODEL_NAME", "gemini-3.6-flash")
 LLM_TEMPERATURE = float(_setting("LLM_TEMPERATURE", "0.3"))
+LLM_REQUEST_TIMEOUT_SECONDS = float(
+    _setting("LLM_REQUEST_TIMEOUT_SECONDS", "30")
+)
+if (
+    not math.isfinite(LLM_REQUEST_TIMEOUT_SECONDS)
+    or LLM_REQUEST_TIMEOUT_SECONDS < 0.001
+):
+    raise ValueError(
+        "LLM_REQUEST_TIMEOUT_SECONDS must be finite and at least 0.001."
+    )
 
 # ── Retrieval ────────────────────────────────────────────────────────
 RETRIEVAL_TOP_K = int(_setting("RETRIEVAL_TOP_K", "5"))
