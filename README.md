@@ -175,6 +175,62 @@ All settings can be customized via environment variables in `.env`:
 | `MAX_HISTORY_TURNS` | `10` | Conversation turns sent to LLM |
 | `CHROMA_COLLECTION_NAME` | `college_docs` | ChromaDB collection |
 
+### Streamlit Community Cloud and Supabase
+
+The default `STORAGE_BACKEND=local` keeps the existing local ChromaDB, SQLite,
+and PDF behavior. For a hosted shared demo, set `STORAGE_BACKEND=supabase` in
+Streamlit Community Cloud's app secrets and add these root-level secrets:
+
+```toml
+STORAGE_BACKEND = "supabase"
+GOOGLE_API_KEY = "..."
+SUPABASE_URL = "https://<project-ref>.supabase.co"
+SUPABASE_SERVICE_ROLE_KEY = "..."
+```
+
+Keep the service-role key private and never put it in source control or expose
+it to browser code. It bypasses Row Level Security and is used only by the
+Streamlit server. This shared-demo backend has **no user accounts or per-user
+data isolation**: all visitors to the same app share its documents,
+conversations, quiz attempts, flashcards, and progress. Do not use it for
+private, sensitive, or confidential material. The database tables have RLS
+enabled and deny browser roles; users must not be granted direct table or RPC
+access. Keep the `campusmind-documents` Storage bucket private as well.
+
+Before switching the app to Supabase, apply
+[`supabase/migrations/001_initial_schema.sql`](./supabase/migrations/001_initial_schema.sql)
+to the intended Supabase project. This is a manual setup step; the app does not
+apply schema changes automatically. Cloud mode stores vectors in PostgreSQL
+with pgvector and Workspace PDFs in private Supabase Storage. It does not read
+or fall back to the repository's local `data/` directory, which is not durable
+Cloud storage.
+
+#### Copy-only local migration
+
+If existing local data should be migrated, first stop the local app and make a
+separate, verified copy of `workspace.sqlite3`, `chroma_db/`, and
+`workspace_documents/`. Point the utility only at that separate copy; it
+refuses source paths that overlap the project's `data/` directory and does not
+write to or delete source files. Start with its offline dry-run:
+
+```powershell
+python -m modules.migrate_local_to_supabase --source-root "C:\path\to\disposable-copy"
+```
+
+Review the counts and checksum summary. Only after applying the SQL schema,
+configuring the private bucket, and deliberately deciding to import the copy,
+provide `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` to the process
+environment and rerun with `--confirm-import`. The import is idempotent and
+copy-only, but it uses multiple remote requests and can stop after a partial
+import; rerunning the same verified copy resumes/upserts records. Keep the
+original local data untouched as the rollback copy. Do not run this utility
+against the only copy of local data.
+
+The pgvector index and retrieval cutoff are configured for Chroma's default
+L2 distance. The migration utility rejects collections explicitly configured
+with another distance metric; verify that the source embedding model matches
+`EMBEDDING_MODEL_NAME` before importing.
+
 ## 🧪 Tech Stack
 
 | Component | Technology | Why |
@@ -186,6 +242,7 @@ All settings can be customized via environment variables in `.env`:
 | Vector Store | ChromaDB | Persistent, no server needed |
 | LLM | Google Gemini (`gemini-3.8-flash` by default) | Configurable through `LLM_MODEL_NAME` |
 | Orchestration | LangChain | Unified interface for RAG pipeline |
+| Hosted storage | Supabase Postgres, pgvector, and private Storage | Optional shared-demo backend |
 
 ## 📝 License
 

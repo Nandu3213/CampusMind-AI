@@ -19,7 +19,13 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import streamlit as st
 
-from config import LOG_FILE, LOG_DIR
+from config import (
+    LOG_FILE,
+    LOG_DIR,
+    STORAGE_BACKEND,
+    StorageConfigurationError,
+    validate_storage_configuration,
+)
 from modules.vector_store import list_documents, delete_document
 from modules.workspace_store import WorkspaceStoreError, update_document_status
 from modules.chat_manager import initialize_history, get_history, get_message_count
@@ -41,15 +47,16 @@ from ui.study_progress import render_study_progress_page
 from ui.flashcards import render_flashcards_page
 
 # ── Logging Setup ────────────────────────────────────────────────────
-LOG_DIR.mkdir(exist_ok=True)
+if STORAGE_BACKEND == "local":
+    LOG_DIR.mkdir(exist_ok=True)
 
+log_handlers = [logging.StreamHandler(sys.stdout)]
+if STORAGE_BACKEND == "local":
+    log_handlers.insert(0, logging.FileHandler(LOG_FILE, encoding="utf-8"))
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=log_handlers,
 )
 logger = logging.getLogger(__name__)
 
@@ -528,6 +535,11 @@ def _render_library_view(docs_info: list[dict]) -> None:
 
 def main() -> None:
     """Application entry point."""
+    try:
+        validate_storage_configuration()
+    except StorageConfigurationError as error:
+        st.error(str(error))
+        st.stop()
     apply_custom_css()
     _initialize_app_state()
     render_sidebar()

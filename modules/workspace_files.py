@@ -9,19 +9,35 @@ import re
 import tempfile
 from typing import Any
 
-from config import DATA_DIR
+import httpx
+from storage3.exceptions import StorageException
+
+from config import DATA_DIR, STORAGE_BACKEND
+from modules.supabase_client import get_supabase_client
 
 WORKSPACE_FILES_DIR = DATA_DIR / "workspace_documents"
+SUPABASE_BUCKET = "campusmind-documents"
 _FILE_ID_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+_DOCUMENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 
 class WorkspaceFileError(RuntimeError):
     """Raised when a Workspace PDF cannot be safely stored or retrieved."""
 
 
+def _remove_cloud_pdf(bucket: Any, object_path: str) -> None:
+    try:
+        bucket.remove([object_path])
+    except (StorageException, httpx.HTTPError) as error:
+        raise WorkspaceFileError(
+            "Workspace could not clean up an unverified PDF."
+        ) from error
+
+
 def store_uploaded_pdf(
     uploaded_file: Any,
     storage_dir: str | Path | None = None,
+    document_id: str | None = None,
 ) -> str:
     """Store an uploaded PDF under a content-addressed name and return its ID."""
     try:
@@ -32,6 +48,26 @@ def store_uploaded_pdf(
         raise WorkspaceFileError("Uploaded PDF content is empty.")
 
     file_id = hashlib.sha256(content).hexdigest()
+    if STORAGE_BACKEND == "supabase":
+        if not document_id or not _DOCUMENT_ID_PATTERN.fullmatch(document_id):
+            raise ValueError("A valid document identifier is required for cloud storage.")
+        object_path = f"documents/{document_id}/{file_id}.pdf"
+        bucket = get_supabase_client().storage.from_(SUPABASE_BUCKET)
+        try:
+            bucket.upload(
+                object_path,
+                content,
+                {"content-type": "application/pdf", "upsert": "true"},
+            )
+            stored = bucket.download(object_path)
+        except (StorageException, httpx.HTTPError) as error:
+            _remove_cloud_pdf(bucket, object_path)
+            raise WorkspaceFileError("Workspace could not store this PDF.") from error
+        if hashlib.sha256(stored).hexdigest() != file_id:
+            _remove_cloud_pdf(bucket, object_path)
+            raise WorkspaceFileError("Stored PDF integrity check failed.")
+        return file_id
+
     root = Path(storage_dir) if storage_dir is not None else WORKSPACE_FILES_DIR
     try:
         root.mkdir(parents=True, exist_ok=True)
@@ -72,10 +108,29 @@ def store_uploaded_pdf(
 def read_stored_pdf(
     file_id: str,
     storage_dir: str | Path | None = None,
+    document_id: str | None = None,
 ) -> bytes | None:
     """Read a stored PDF only when its content-addressed identifier is valid."""
     if not _FILE_ID_PATTERN.fullmatch(file_id or ""):
         raise ValueError("Invalid Workspace file identifier.")
+    if STORAGE_BACKEND == "supabase":
+        if not document_id or not _DOCUMENT_ID_PATTERN.fullmatch(document_id):
+            raise ValueError("A valid document identifier is required for cloud storage.")
+        object_path = f"documents/{document_id}/{file_id}.pdf"
+        try:
+            content = get_supabase_client().storage.from_(SUPABASE_BUCKET).download(
+                object_path
+            )
+        except StorageException as error:
+            if str(getattr(error, "status", "")) == "404":
+                return None
+            raise WorkspaceFileError("Workspace could not read this PDF.") from error
+        except httpx.HTTPError as error:
+            raise WorkspaceFileError("Workspace could not read this PDF.") from error
+        if hashlib.sha256(content).hexdigest() != file_id:
+            raise WorkspaceFileError("Stored PDF integrity check failed.")
+        return content
+
     root = Path(storage_dir) if storage_dir is not None else WORKSPACE_FILES_DIR
     resolved_root = root.resolve()
     path = (resolved_root / f"{file_id}.pdf").resolve()
@@ -95,10 +150,23 @@ def read_stored_pdf(
 def delete_stored_pdf(
     file_id: str,
     storage_dir: str | Path | None = None,
+    document_id: str | None = None,
 ) -> bool:
     """Delete one explicitly selected Workspace-owned PDF by its safe ID."""
     if not _FILE_ID_PATTERN.fullmatch(file_id or ""):
         raise ValueError("Invalid Workspace file identifier.")
+    if STORAGE_BACKEND == "supabase":
+        if not document_id or not _DOCUMENT_ID_PATTERN.fullmatch(document_id):
+            raise ValueError("A valid document identifier is required for cloud storage.")
+        object_path = f"documents/{document_id}/{file_id}.pdf"
+        try:
+            removed = get_supabase_client().storage.from_(SUPABASE_BUCKET).remove(
+                [object_path]
+            )
+        except (StorageException, httpx.HTTPError) as error:
+            raise WorkspaceFileError("Workspace could not remove this PDF.") from error
+        return bool(removed)
+
     root = Path(storage_dir) if storage_dir is not None else WORKSPACE_FILES_DIR
     resolved_root = root.resolve()
     path = (resolved_root / f"{file_id}.pdf").resolve()

@@ -180,9 +180,19 @@ def _process_uploads(uploaded_files: list) -> None:
                 text=f"Chunking file {i + 1} of {len(uploaded_files)}",
             )
             chunks = chunk_documents(pages)
+            document_id = (
+                chunks[0].metadata.get("doc_hash")
+                if chunks
+                else pages[0].metadata.get("doc_hash")
+                if pages
+                else None
+            )
 
             try:
-                stored_file_id = store_uploaded_pdf(uploaded_file)
+                stored_file_id = store_uploaded_pdf(
+                    uploaded_file,
+                    document_id=document_id,
+                )
             except WorkspaceFileError:
                 file_storage_failed = True
                 logger.error(
@@ -197,13 +207,6 @@ def _process_uploads(uploaded_files: list) -> None:
             )
             added = add_documents(chunks)
             total_chunks_added += added
-            document_id = (
-                chunks[0].metadata.get("doc_hash")
-                if chunks
-                else pages[0].metadata.get("doc_hash")
-                if pages
-                else None
-            )
             total_pages = (
                 pages[0].metadata.get("total_pages", len(pages))
                 if pages

@@ -17,29 +17,223 @@ Design Decisions:
 """
 
 import logging
+import hashlib
+import json
+from typing import Any
+
+import httpx
 from langchain_core.documents import Document
 from langchain_chroma import Chroma
+from postgrest.exceptions import APIError
 
-from config import CHROMA_DB_DIR, CHROMA_COLLECTION_NAME, RETRIEVAL_TOP_K
+from config import (
+    CHROMA_DB_DIR,
+    CHROMA_COLLECTION_NAME,
+    RETRIEVAL_MAX_DISTANCE,
+    RETRIEVAL_TOP_K,
+    STORAGE_BACKEND,
+)
 from modules.exam_prep import (
     build_exam_retrieval_queries,
     is_document_wide_exam_request,
     is_exam_prep_query,
 )
 from modules.embeddings import get_embedding_model
+from modules.supabase_client import get_supabase_client
 
 logger = logging.getLogger(__name__)
 
 # Measured on the existing 43-chunk collection: the closest unrelated query
 # was 1.296, while the most distant borderline/ambiguous query was 1.136.
-RETRIEVAL_MAX_DISTANCE = 1.2
 # Keep broad document-wide prompts within a bounded LLM context.
 EXAM_RETRIEVAL_MAX_CHUNKS = 50
 
 
+class SupabaseVectorStore:
+    """Chroma-compatible operations backed by PostgreSQL and pgvector."""
+
+    def __init__(self) -> None:
+        self._client = get_supabase_client()
+        self._embeddings = get_embedding_model()
+        self._collection = self
+
+    @staticmethod
+    def _metadata(document: Document) -> dict[str, Any]:
+        metadata = dict(document.metadata)
+        metadata.setdefault("source", "Unknown")
+        metadata.setdefault("page", 0)
+        metadata.setdefault("total_pages", 0)
+        metadata.setdefault("doc_hash", "")
+        metadata.setdefault("chunk_index", 0)
+        return metadata
+
+    @staticmethod
+    def _chunk_id(document: Document) -> str:
+        metadata = SupabaseVectorStore._metadata(document)
+        stable_key = "\0".join((
+            str(metadata["doc_hash"]),
+            str(metadata["page"]),
+            str(metadata["chunk_index"]),
+            document.page_content,
+        ))
+        return hashlib.sha256(stable_key.encode("utf-8")).hexdigest()
+
+    def add_documents(self, documents: list[Document]) -> list[str]:
+        if not documents:
+            return []
+        groups: dict[str, list[Document]] = {}
+        for document in documents:
+            metadata = self._metadata(document)
+            document_id = str(metadata["doc_hash"])
+            if not document_id:
+                raise ValueError("Every stored chunk must have a document hash.")
+            groups.setdefault(document_id, []).append(document)
+
+        written = 0
+        try:
+            for document_id, chunks in groups.items():
+                metadata = self._metadata(chunks[0])
+                vectors = self._embeddings.embed_documents(
+                    [chunk.page_content for chunk in chunks]
+                )
+                records = []
+                for chunk, vector in zip(chunks, vectors):
+                    chunk_metadata = self._metadata(chunk)
+                    records.append({
+                        "id": self._chunk_id(chunk),
+                        "source_name": str(chunk_metadata["source"]),
+                        "page": int(chunk_metadata["page"]),
+                        "total_pages": int(chunk_metadata["total_pages"]),
+                        "chunk_index": int(chunk_metadata["chunk_index"]),
+                        "content": chunk.page_content,
+                        "embedding": vector,
+                        "metadata": chunk_metadata,
+                    })
+                response = self._client.rpc(
+                    "upsert_document_chunks",
+                    {
+                        "document_record": {
+                            "id": document_id,
+                            "source_name": str(metadata["source"]),
+                            "status": "processed",
+                            "total_pages": int(metadata["total_pages"]),
+                            "chunk_count": len(chunks),
+                            "metadata": {"doc_hash": document_id},
+                        },
+                        "chunk_records": records,
+                    },
+                ).execute()
+                written += int(response.data or 0)
+        except (APIError, httpx.HTTPError) as error:
+            raise RuntimeError("Supabase vector storage failed.") from error
+        return [self._chunk_id(document) for document in documents[:written]]
+
+    def get(
+        self,
+        include: list[str] | None = None,
+        where: dict[str, Any] | None = None,
+    ) -> dict[str, list[Any]]:
+        requested = set(include or [])
+        query = self._client.table("document_chunks").select(
+            "id,document_id,source_name,page,total_pages,chunk_index,content,metadata"
+        )
+        if where and "doc_hash" in where:
+            query = query.eq("document_id", where["doc_hash"])
+        rows = []
+        start = 0
+        while True:
+            try:
+                response = query.range(start, start + 999).execute()
+            except (APIError, httpx.HTTPError) as error:
+                raise RuntimeError("Supabase vector read failed.") from error
+            page_rows = response.data or []
+            rows.extend(page_rows)
+            if len(page_rows) < 1000:
+                break
+            start += 1000
+        result: dict[str, list[Any]] = {"ids": [row["id"] for row in rows]}
+        if "documents" in requested:
+            result["documents"] = [row["content"] for row in rows]
+        if "metadatas" in requested:
+            result["metadatas"] = [self._row_metadata(row) for row in rows]
+        if "embeddings" in requested:
+            result["embeddings"] = []
+            raise ValueError(
+                "Embedding export is restricted to the explicit migration utility."
+            )
+        return result
+
+    @staticmethod
+    def _row_metadata(row: dict[str, Any]) -> dict[str, Any]:
+        metadata = row.get("metadata") or {}
+        if isinstance(metadata, str):
+            metadata = json.loads(metadata)
+        return {
+            **metadata,
+            "source": row["source_name"],
+            "page": row["page"],
+            "total_pages": row["total_pages"],
+            "doc_hash": row["document_id"],
+            "chunk_index": row["chunk_index"],
+        }
+
+    def similarity_search_with_score(
+        self,
+        query: str,
+        k: int = 5,
+        filter: dict[str, Any] | None = None,
+    ) -> list[tuple[Document, float]]:
+        embedding = self._embeddings.embed_query(query)
+        filter_document_id = filter.get("doc_hash") if filter else None
+        try:
+            response = self._client.rpc(
+                "search_document_chunks",
+                {
+                    "query_embedding": embedding,
+                    "match_count": k,
+                    "filter_document_id": filter_document_id,
+                    "max_distance": RETRIEVAL_MAX_DISTANCE,
+                },
+            ).execute()
+        except (APIError, httpx.HTTPError) as error:
+            raise RuntimeError("Supabase vector search failed.") from error
+        return [
+            (
+                Document(
+                    page_content=row["content"],
+                    metadata={
+                        **(row.get("metadata") or {}),
+                        "source": row["source_name"],
+                        "page": row["page"],
+                        "total_pages": (row.get("metadata") or {}).get("total_pages", 0),
+                        "doc_hash": row["document_id"],
+                        "chunk_index": row["chunk_index"],
+                    },
+                ),
+                float(row["distance"]),
+            )
+            for row in (response.data or [])
+        ]
+
+    def delete(self, ids: list[str]) -> None:
+        if not ids:
+            return
+        try:
+            self._client.table("document_chunks").delete().in_("id", ids).execute()
+        except (APIError, httpx.HTTPError) as error:
+            raise RuntimeError("Supabase vector deletion failed.") from error
+
+    def delete_collection(self, collection_name: str) -> None:
+        try:
+            self._client.table("document_chunks").delete().neq("id", "").execute()
+            self._client.table("documents").delete().neq("id", "").execute()
+        except (APIError, httpx.HTTPError) as error:
+            raise RuntimeError("Supabase vector collection deletion failed.") from error
+
+
 def get_vector_store(
     collection_name: str = CHROMA_COLLECTION_NAME,
-) -> Chroma:
+) -> Chroma | SupabaseVectorStore:
     """
     Return the persistent ChromaDB vector store instance.
 
@@ -53,6 +247,8 @@ def get_vector_store(
     Chroma
         A LangChain Chroma wrapper backed by persistent storage.
     """
+    if STORAGE_BACKEND == "supabase":
+        return SupabaseVectorStore()
     embeddings = get_embedding_model()
 
     vector_store = Chroma(
@@ -106,6 +302,8 @@ def add_documents(
                 m.get("doc_hash") for m in existing["metadatas"] if m
             }
     except Exception:
+        if STORAGE_BACKEND == "supabase":
+            raise
         logger.debug("Could not check existing hashes (new collection?).")
 
     new_docs = [
@@ -306,6 +504,8 @@ def list_documents(
     try:
         existing = store.get(include=["metadatas"])
     except Exception:
+        if STORAGE_BACKEND == "supabase":
+            raise
         return []
 
     if not existing or not existing.get("metadatas"):
@@ -355,6 +555,8 @@ def delete_document(
     try:
         existing = store.get(include=["metadatas"])
     except Exception:
+        if STORAGE_BACKEND == "supabase":
+            raise
         return 0
 
     if not existing or not existing.get("ids"):
@@ -377,6 +579,9 @@ def delete_document(
 def clear_all(collection_name: str = CHROMA_COLLECTION_NAME) -> None:
     """Delete the entire collection."""
     store = get_vector_store(collection_name)
+    if STORAGE_BACKEND == "supabase":
+        store.delete_collection(collection_name)
+        return
     try:
         store._client.delete_collection(collection_name)
         logger.info("Cleared collection '%s'.", collection_name)

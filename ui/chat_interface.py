@@ -393,8 +393,8 @@ def _handle_user_input(query: str, exam_mode: bool | None = None) -> None:
 
             except MissingAPIKeyError:
                 error_msg = (
-                    "Gemini is not configured. Add a valid GOOGLE_API_KEY to "
-                    "the local .env file."
+                    "Gemini is not configured. Set GOOGLE_API_KEY in the "
+                    "environment or Streamlit secrets."
                 )
                 st.error(error_msg)
                 add_assistant_message(st.session_state, error_msg)

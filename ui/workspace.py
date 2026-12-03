@@ -107,7 +107,10 @@ def _render_item_detail(
             stored_file_id = metadata.get("stored_file_id")
             if stored_file_id:
                 try:
-                    pdf_bytes = read_stored_pdf(stored_file_id)
+                    pdf_bytes = read_stored_pdf(
+                        stored_file_id,
+                        document_id=item.get("document_id"),
+                    )
                     if pdf_bytes:
                         source_name = (
                             item["source_filenames"][0]
@@ -263,7 +266,8 @@ def _render_item_card(item: dict, db_path: str | Path | None) -> None:
                     ):
                         try:
                             delete_stored_pdf(
-                                item_to_delete["metadata"]["stored_file_id"]
+                                item_to_delete["metadata"]["stored_file_id"],
+                                document_id=item_to_delete.get("document_id"),
                             )
                         except (WorkspaceFileError, ValueError):
                             st.session_state["workspace_notice"] = (

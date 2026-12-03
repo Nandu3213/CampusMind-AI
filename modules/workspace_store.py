@@ -11,7 +11,7 @@ import sqlite3
 import uuid
 from typing import Any, Iterator
 
-from config import DATA_DIR
+from config import DATA_DIR, STORAGE_BACKEND
 from modules.exam_prep import get_exam_intents, normalize_exam_query
 
 WORKSPACE_DB_PATH = DATA_DIR / "workspace.sqlite3"
@@ -70,6 +70,14 @@ def _json_load(value: str | None, fallback: Any) -> Any:
 
 def _connection_path(db_path: str | Path | None) -> Path:
     return Path(db_path) if db_path is not None else WORKSPACE_DB_PATH
+
+
+def _cloud_store(db_path: str | Path | None = None):
+    if db_path is not None or STORAGE_BACKEND != "supabase":
+        return None
+    from modules import supabase_workspace_store
+
+    return supabase_workspace_store
 
 
 @contextmanager
@@ -228,6 +236,9 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
 
 def initialize_workspace(db_path: str | Path | None = None) -> None:
     """Create the versioned schema if the target is new; preserve unknown schemas."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.initialize_workspace()
     with _connection(db_path):
         pass
 
@@ -391,6 +402,9 @@ def create_conversation(
     db_path: str | Path | None = None,
 ) -> str:
     """Create a durable conversation and return its ID."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.create_conversation(title, source_filenames)
     conversation_id = str(uuid.uuid4())
     now = _now()
     with _connection(db_path) as connection:
@@ -427,6 +441,22 @@ def save_workspace_item(
     db_path: str | Path | None = None,
 ) -> str:
     """Save a question, generated output, or document record."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.save_workspace_item(
+            category=category,
+            item_type=item_type,
+            title=title,
+            content=content,
+            input_text=input_text,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            document_id=document_id,
+            source_filenames=source_filenames,
+            page_references=page_references,
+            document_ids=document_ids,
+            metadata=metadata,
+        )
     if category not in _ITEM_CATEGORIES:
         raise ValueError(f"Unsupported Workspace category: {category}")
 
@@ -514,6 +544,16 @@ def save_document_record(
     db_path: str | Path | None = None,
 ) -> str:
     """Save upload metadata only; PDF bytes remain in their existing location."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.save_document_record(
+            source_name=source_name,
+            document_id=document_id,
+            status=status,
+            total_pages=total_pages,
+            chunk_count=chunk_count,
+            stored_file_id=stored_file_id,
+        )
     title = _format_subject(Path(source_name).stem) or "Uploaded PDF"
     return save_workspace_item(
         category="my_documents",
@@ -540,6 +580,9 @@ def update_document_status(
     db_path: str | Path | None = None,
 ) -> bool:
     """Update Workspace metadata after a document is removed from ChromaDB."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.update_document_status(document_id, status)
     with _connection(db_path) as connection:
         row = connection.execute(
             "SELECT id, metadata_json FROM workspace_items "
@@ -565,6 +608,9 @@ def list_items(
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
     """List saved items with optional category, text, and order filters."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.list_items(category, query, sort, limit)
     if category is not None and category not in _ITEM_CATEGORIES:
         raise ValueError(f"Unsupported Workspace category: {category}")
     if sort not in {"newest", "oldest"}:
@@ -607,6 +653,9 @@ def _item_from_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def get_item(item_id: str, db_path: str | Path | None = None) -> dict[str, Any] | None:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_item(item_id)
     with _connection(db_path) as connection:
         row = connection.execute(
             "SELECT * FROM workspace_items WHERE id = ?",
@@ -619,6 +668,9 @@ def get_turn_items(
     turn_id: str,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_turn_items(turn_id)
     with _connection(db_path) as connection:
         rows = connection.execute(
             "SELECT * FROM workspace_items WHERE turn_id = ? "
@@ -633,6 +685,9 @@ def rename_item(
     title: str,
     db_path: str | Path | None = None,
 ) -> bool:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.rename_item(item_id, title)
     normalized_title = re.sub(r"\s+", " ", (title or "").strip())
     if not normalized_title:
         raise ValueError("A title is required.")
@@ -658,6 +713,9 @@ def rename_item(
 
 
 def delete_item(item_id: str, db_path: str | Path | None = None) -> bool:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.delete_item(item_id)
     with _connection(db_path) as connection:
         cursor = connection.execute(
             "DELETE FROM workspace_items WHERE id = ?",
@@ -672,6 +730,9 @@ def list_conversations(
     limit: int = 500,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.list_conversations(query, sort, limit)
     if sort not in {"newest", "oldest"}:
         raise ValueError("sort must be 'newest' or 'oldest'")
     if limit < 1:
@@ -718,6 +779,9 @@ def get_conversation(
     conversation_id: str,
     db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_conversation(conversation_id)
     with _connection(db_path) as connection:
         conversation = connection.execute(
             "SELECT * FROM workspace_conversations WHERE id = ?",
@@ -744,6 +808,9 @@ def rename_conversation(
     title: str,
     db_path: str | Path | None = None,
 ) -> bool:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.rename_conversation(conversation_id, title)
     normalized_title = re.sub(r"\s+", " ", (title or "").strip())
     if not normalized_title:
         raise ValueError("A title is required.")
@@ -771,6 +838,9 @@ def delete_conversation(
     conversation_id: str,
     db_path: str | Path | None = None,
 ) -> bool:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.delete_conversation(conversation_id)
     with _connection(db_path) as connection:
         cursor = connection.execute(
             "DELETE FROM workspace_conversations WHERE id = ?",
@@ -788,6 +858,14 @@ def save_quiz_attempt(
     db_path: str | Path | None = None,
 ) -> str:
     """Persist a completed quiz and its submitted answers."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.save_quiz_attempt(
+            document_id=document_id,
+            source_name=source_name,
+            questions=questions,
+            answers=answers,
+        )
     if not document_id.strip() or not source_name.strip():
         raise ValueError("A source document is required.")
     if not questions or len(questions) != len(answers):
@@ -867,6 +945,9 @@ def get_quiz_attempt(
     attempt_id: str,
     db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_quiz_attempt(attempt_id)
     with _connection(db_path) as connection:
         row = connection.execute(
             "SELECT * FROM workspace_quiz_attempts WHERE id = ?",
@@ -879,6 +960,9 @@ def list_quiz_attempts(
     limit: int = 100,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.list_quiz_attempts(limit)
     if limit < 1:
         raise ValueError("limit must be positive")
     with _connection(db_path) as connection:
@@ -898,6 +982,13 @@ def save_flashcard_deck(
     db_path: str | Path | None = None,
 ) -> str:
     """Persist a generated flashcard deck and its initial review states."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.save_flashcard_deck(
+            document_id=document_id,
+            source_name=source_name,
+            cards=cards,
+        )
     if not document_id.strip() or not source_name.strip():
         raise ValueError("A source document is required.")
     if not cards:
@@ -973,6 +1064,9 @@ def get_flashcard_deck(
     deck_id: str,
     db_path: str | Path | None = None,
 ) -> dict[str, Any] | None:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_flashcard_deck(deck_id)
     with _connection(db_path) as connection:
         deck_row = connection.execute(
             "SELECT * FROM workspace_flashcard_decks WHERE id = ?",
@@ -992,6 +1086,9 @@ def list_flashcard_decks(
     limit: int = 100,
     db_path: str | Path | None = None,
 ) -> list[dict[str, Any]]:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.list_flashcard_decks(limit)
     if limit < 1:
         raise ValueError("limit must be positive")
     with _connection(db_path) as connection:
@@ -1018,6 +1115,9 @@ def update_flashcard_review_status(
     db_path: str | Path | None = None,
 ) -> bool:
     """Persist whether a card is known or needs revision."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.update_flashcard_review_status(deck_id, card_id, status)
     if status not in {"known", "revision"}:
         raise ValueError("status must be 'known' or 'revision'")
     now = _now()
@@ -1039,6 +1139,9 @@ def get_study_progress(
     db_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Calculate dashboard statistics exclusively from persistent Workspace records."""
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.get_study_progress()
     with _connection(db_path) as connection:
         document_rows = connection.execute(
             "SELECT metadata_json FROM workspace_items WHERE category = 'my_documents'"
@@ -1137,6 +1240,9 @@ def get_study_progress(
 
 
 def category_counts(db_path: str | Path | None = None) -> dict[str, int]:
+    cloud = _cloud_store(db_path)
+    if cloud:
+        return cloud.category_counts()
     with _connection(db_path) as connection:
         rows = connection.execute(
             "SELECT category, COUNT(*) AS count FROM workspace_items GROUP BY category"
